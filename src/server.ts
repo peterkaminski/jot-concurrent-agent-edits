@@ -14,6 +14,7 @@ import {
   type SavedCollabState,
   type ServerHelloMessage,
   type ServerMutationMessage,
+  type ServerCheckpointMessage,
   type ServerPresenceMessage,
   type ServerPresenceLeaveMessage,
   applyClientMutations,
@@ -474,9 +475,9 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
       senderId: "__api__",
       senderCounter: result.senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: result.idListUpdates,
     });
+    maybeBroadcastCheckpoint(note);
   }
   broadcastNoteUpdate(note);
 
@@ -812,9 +813,9 @@ app.post("/api/share/:shareId/edit", (req, res) => {
       senderId: "__api__",
       senderCounter: result.senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: result.idListUpdates,
     });
+    maybeBroadcastCheckpoint(note);
   }
   broadcastNoteUpdate(note);
   res.json({ ok: true, savedAt: note.updatedAt, serverCounter: note.collab.serverCounter });
@@ -1229,7 +1230,6 @@ function handleEditorMessage(conn: ClientConn, data: string) {
       senderId: mutationMsg.clientId,
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: [],
     });
     return;
@@ -1251,7 +1251,6 @@ function handleEditorMessage(conn: ClientConn, data: string) {
       senderId: mutationMsg.clientId,
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: [],
     });
     return;
@@ -1267,13 +1266,13 @@ function handleEditorMessage(conn: ClientConn, data: string) {
     senderId: mutationMsg.clientId,
     senderCounter,
     serverCounter: note.collab.serverCounter,
-    markdown: note.markdown,
     idListUpdates: result.idListUpdates,
   });
+  maybeBroadcastCheckpoint(note);
   broadcastNoteUpdate(note);
 }
 
-type AnyServerMessage = (ServerHelloMessage & { clientId?: string }) | ServerMutationMessage | ServerPresenceMessage | ServerPresenceLeaveMessage | { type: "updated"; noteId: string; shareId: string; updatedAt: string } | { type: "threads-updated"; noteId: string; shareId: string };
+type AnyServerMessage = (ServerHelloMessage & { clientId?: string }) | ServerMutationMessage | ServerCheckpointMessage | ServerPresenceMessage | ServerPresenceLeaveMessage | { type: "updated"; noteId: string; shareId: string; updatedAt: string } | { type: "threads-updated"; noteId: string; shareId: string };
 
 function sendServerMessage(ws: WebSocket, message: AnyServerMessage) {
   if (ws.readyState === 1) {
@@ -1322,6 +1321,41 @@ function broadcastEditorMutation(note: NoteRecord, message: ServerMutationMessag
     if (isCollaborativeConn(conn, note.id)) {
       sendServerMessage(conn.ws, message);
     }
+  }
+}
+
+// Periodic full-state snapshot — cheap drift-resync backstop now that per-mutation
+// broadcasts are delta-only. Throttled by maybeBroadcastCheckpoint.
+function broadcastCheckpoint(note: NoteRecord) {
+  const message: ServerCheckpointMessage = {
+    type: "checkpoint",
+    serverCounter: note.collab.serverCounter,
+    markdown: note.markdown,
+    idListState: saveCollabState(note.collab).idListState,
+  };
+  for (const conn of clients) {
+    if (isCollaborativeConn(conn, note.id)) {
+      sendServerMessage(conn.ws, message);
+    }
+  }
+}
+
+const CHECKPOINT_MAX_MUTATIONS = 50;
+const CHECKPOINT_MAX_MS = 2000;
+const checkpointState = new Map<string, { mutations: number; lastTime: number }>();
+
+function maybeBroadcastCheckpoint(note: NoteRecord) {
+  const now = Date.now();
+  let state = checkpointState.get(note.id);
+  if (!state) {
+    state = { mutations: 0, lastTime: now };
+    checkpointState.set(note.id, state);
+  }
+  state.mutations++;
+  if (state.mutations >= CHECKPOINT_MAX_MUTATIONS || now - state.lastTime >= CHECKPOINT_MAX_MS) {
+    state.mutations = 0;
+    state.lastTime = now;
+    broadcastCheckpoint(note);
   }
 }
 
